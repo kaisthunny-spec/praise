@@ -1,5 +1,5 @@
 // 찬양 악보 – 오프라인용 서비스 워커 (앱 화면 파일만 저장, 악보는 IndexedDB에 저장됨)
-const CACHE = 'praise-app-v1';
+const CACHE = 'praise-app-v2';
 const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));

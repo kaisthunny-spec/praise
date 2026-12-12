@@ -254,6 +254,7 @@ progress{width:100%;height:14px}
 
 <script>
 'use strict';
+const APP_VERSION = '1.1';
 /* ---------- 기본 도구 ---------- */
 const $ = s => document.querySelector(s);
 function el(tag, props = {}, ...kids) {
@@ -294,7 +295,15 @@ function openDB() {
 const reqP = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
 const txDone = t => new Promise((res, rej) => { t.oncomplete = () => res(); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error || new Error('저장 실패')); });
 const tx = (stores, mode = 'readonly') => db.transaction(stores, mode);
-async function getImage(id) { const r = await reqP(tx('images').objectStore('images').get(id)); return r ? r.blob : null; }
+// Safari(아이패드)는 IndexedDB에 넣은 Blob을 나중에 못 읽는 경우가 있어, 이미지는 순수 데이터(ArrayBuffer)로 저장한다.
+async function imgRecord(id, blob) { return { id, type: blob.type || 'image/jpeg', data: await blob.arrayBuffer() }; }
+async function getImage(id) {
+  const r = await reqP(tx('images').objectStore('images').get(id));
+  if (!r) return null;
+  if (r.data) return new Blob([r.data], { type: r.type || 'image/jpeg' });
+  if (r.blob) { try { return new Blob([await r.blob.arrayBuffer()], { type: r.blob.type || 'image/jpeg' }); } catch (e) { return null; } }
+  return null;
+}
 async function saveSong(song, newImages = [], removeIds = []) {
   const t = tx(['songs', 'images'], 'readwrite');
   for (const x of newImages) t.objectStore('images').put(x);
@@ -566,11 +575,17 @@ async function openSong(id) {
   for (const pid of s.pages) {
     const blob = await getImage(pid);
     if (state.current !== id) return;
-    if (!blob) continue;
+    if (!blob) { pages.append(brokenNote()); continue; }
     const u = URL.createObjectURL(blob); urls.push(u);
-    pages.append(el('img', { src: u, alt: s.title, draggable: 'false' }));
+    const img = el('img', { src: u, alt: s.title, draggable: 'false' });
+    img.onerror = () => img.replaceWith(brokenNote());
+    pages.append(img);
   }
   pages.scrollTop = 0;
+}
+function brokenNote() {
+  return el('div', { class: 'welcome' }, el('p', { text: '이 악보 이미지를 읽을 수 없어요.' }),
+    el('p', { text: '“편집”에서 이미지를 다시 넣거나, ⚙ 관리 → 모두 지우기 후 ZIP을 다시 가져와 주세요.' }));
 }
 function showWelcome() {
   clearPages();
@@ -696,8 +711,10 @@ async function saveEditor() {
   const old = ed.song, now = Date.now();
   const song = old ? { ...old } : { id: uid(), createdAt: now };
   Object.assign(song, { title, key: edKey(), bpm: Number($('#fBpm').value) || null, timeSig: $('#fTime').value, notes: $('#fNotes').value.trim(), updatedAt: now });
-  const newImgs = [];
-  song.pages = ed.pages.map(p => { if (p.id) return p.id; const id = uid(); newImgs.push({ id, blob: p.blob }); return id; });
+  const newImgs = []; song.pages = [];
+  try {
+    for (const p of ed.pages) { if (p.id) { song.pages.push(p.id); continue; } const id = uid(); newImgs.push(await imgRecord(id, p.blob)); song.pages.push(id); }
+  } catch (e) { console.error(e); return toast('이미지를 읽지 못했어요. 다시 넣어 주세요.'); }
   const removed = old ? old.pages.filter(id => !song.pages.includes(id)) : [];
   try { await saveSong(song, newImgs, removed); } catch (e) { console.error(e); return toast('저장하지 못했어요: ' + e.message); }
   if (old) state.songs[state.songs.indexOf(old)] = song; else state.songs.push(song);
@@ -723,7 +740,7 @@ const dlgManage = $('#dlgManage');
 let busy = false;
 async function openManage() {
   const n = state.songs.length;
-  let txt = `이 기기에 저장된 악보: ${n}곡`;
+  let txt = `앱 버전 ${APP_VERSION} · 이 기기에 저장된 악보: ${n}곡`;
   try { const e = await navigator.storage?.estimate?.(); if (e) txt += ` · 사용 용량 약 ${Math.round(e.usage / 1048576)}MB`; const p = await navigator.storage?.persisted?.(); if (p) txt += ' · 영구 보관 설정됨'; } catch (e) { }
   $('#mInfo').textContent = txt;
   $('#mInstall').hidden = !(isIOS && !isStandalone());
@@ -750,7 +767,7 @@ async function importSongs(items, setlist) {
         if (skipDup && seen.has(dk)) { skipped++; const ex = state.songs.find(s => dupKey(s.title, s.key) === dk); if (ex && it.id) idMap[it.id] = ex.id; continue; }
         try {
           const mine = [], pages = [];
-          for (const g of it.getters) { const blob = await g(); const id = uid(); mine.push({ id, blob }); pages.push(id); }
+          for (const g of it.getters) { const blob = await g(); const id = uid(); mine.push(await imgRecord(id, blob)); pages.push(id); }
           if (!pages.length) { failed++; continue; }
           const now = Date.now();
           const id = it.id && !state.byId.has(it.id) ? it.id : uid();
@@ -945,7 +962,11 @@ async function init() {
   const last = pref('current');
   if (last && state.byId.has(last)) openSong(last); else { showWelcome(); renderBar(); }
   if (isNarrow() && !state.current) document.body.classList.remove('side-hidden');
-  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => { });
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+    navigator.serviceWorker.register('sw.js').then(r => r.update()).catch(() => { });
+    let reloaded = false;
+    if (navigator.serviceWorker.controller) navigator.serviceWorker.addEventListener('controllerchange', () => { if (!reloaded) { reloaded = true; location.reload(); } });
+  }
 }
 init();
 </script>
